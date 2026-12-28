@@ -6,20 +6,17 @@
 //
 // Chama o receive() de verdade, com assinatura válida e banco de verdade. Só a
 // rede é simulada (OpenAI e Graph API), então não gasta token nem manda
-// mensagem pra ninguém. Prova duas coisas:
+// mensagem pra ninguém. Prova três coisas:
 //   1. webhook reentregue pelo Meta não faz o bot agir duas vezes;
-//   2. quantidade inválida vinda do modelo não vira pedido.
+//   2. quantidade inválida vinda do modelo não vira pedido;
+//   3. dois clientes do bot na última unidade: um leva, o outro recebe o motivo.
 import assert from 'node:assert';
 import crypto from 'node:crypto';
 import { createServer } from 'node:http';
 import type { Request, Response } from 'express';
+import { assertTestDatabase } from '../../utils/selfcheckDb';
 
-// Este script grava e altera dados: só roda em banco local com "test" no nome.
-const dbUrl = new URL(process.env.DATABASE_URL ?? 'postgresql://ausente/ausente');
-if (!['localhost', '127.0.0.1'].includes(dbUrl.hostname) || !/test/i.test(dbUrl.pathname)) {
-  console.error('Recusado: DATABASE_URL precisa ser um banco local com "test" no nome.');
-  process.exit(1);
-}
+assertTestDatabase();
 
 const APP_SECRET = 'segredo-de-teste';
 Object.assign(process.env, {
@@ -53,9 +50,12 @@ async function main() {
     where: { category: 'ACRESCIMOS', available: true, archived: false },
   });
 
+  // Contagem que tenha sobrado de outro teste recusaria pedidos daqui.
+  await prisma.menuItem.updateMany({ where: { id: { in: [bebida.id, acrescimo.id] } }, data: { stock: null } });
+
   let itensDoModelo: Item[] = [];
   let enviosWhatsapp = 0;
-  let resultadoDaTool: { sucesso?: boolean; erro?: string } | null = null;
+  let resultadosDaTool: Array<{ sucesso?: boolean; erro?: string }> = [];
 
   globalThis.fetch = (async (input: unknown, init?: { body?: string }) => {
     const url = String(input);
@@ -68,7 +68,7 @@ async function main() {
     const { messages } = JSON.parse(init?.body ?? '{}');
     const ultima = messages[messages.length - 1];
     if (ultima.role === 'tool') {
-      resultadoDaTool = JSON.parse(ultima.content);
+      resultadosDaTool.push(JSON.parse(ultima.content));
       return Response.json({ choices: [{ message: { role: 'assistant', content: 'Certo!' } }] });
     }
     const args = {
@@ -118,7 +118,7 @@ async function main() {
   const falhas: string[] = [];
   async function caso(nome: string, fn: () => Promise<void>) {
     enviosWhatsapp = 0;
-    resultadoDaTool = null;
+    resultadosDaTool = [];
     try {
       await fn();
       console.log(`ok     ${nome}`);
@@ -176,10 +176,25 @@ async function main() {
       await entregar(mensagem(phone));
       const pedidos = await pedidosDe(phone);
       assert.strictEqual(pedidos.length, 0, `pedido criado com total ${pedidos[0]?.total}`);
-      assert.strictEqual(resultadoDaTool?.sucesso, false);
-      assert.match(resultadoDaTool?.erro ?? '', /quantidade|pelo menos um item/i);
+      assert.strictEqual(resultadosDaTool[0]?.sucesso, false);
+      assert.match(resultadosDaTool[0]?.erro ?? '', /quantidade|pelo menos um item/i);
     });
   }
+
+  await caso('dois clientes do bot na última unidade: só um leva', async () => {
+    itensDoModelo = [{ nome_item: bebida.name, quantidade: 1 }];
+    await prisma.menuItem.update({ where: { id: bebida.id }, data: { stock: 1 } });
+    const clientes = [novoTelefone(), novoTelefone()];
+    try {
+      await Promise.all(clientes.map((phone) => entregar(mensagem(phone))));
+      const pedidos = (await Promise.all(clientes.map(pedidosDe))).flat();
+      assert.strictEqual(pedidos.length, 1, `${pedidos.length} pedidos criados`);
+      assert.strictEqual(enviosWhatsapp, 2, 'os dois precisam de resposta');
+      assert.match(resultadosDaTool.find((r) => !r.sucesso)?.erro ?? '', /esgotar/);
+    } finally {
+      await prisma.menuItem.update({ where: { id: bebida.id }, data: { stock: null } });
+    }
+  });
 
   await prisma.$disconnect();
   if (falhas.length > 0) {

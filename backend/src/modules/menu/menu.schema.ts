@@ -15,5 +15,10 @@ const menuItemBase = z.object({
   requiredChoice: requiredChoiceSchema.optional(),
 });
 
+// Fora do createMenuItemSchema/updateMenuItemSchema de propósito: se o estoque
+// fosse junto com nome e preço, corrigir um preço regravaria a contagem antiga.
+const stockValue = z.number().int().min(0).max(100_000).nullable();
+export const updateStockSchema = z.object({ stock: stockValue, previous: stockValue }).strict();
+
 export const createMenuItemSchema = menuItemBase.strict();
 export const updateMenuItemSchema = menuItemBase.partial().strict();

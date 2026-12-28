@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import * as menuService from './menu.service';
-import { createMenuItemSchema, updateMenuItemSchema } from './menu.schema';
-import { getIO } from '../../socket/socket';
+import { createMenuItemSchema, updateMenuItemSchema, updateStockSchema } from './menu.schema';
+import { broadcastAvailability } from './stock';
 
 export const list = async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -43,11 +43,19 @@ export const updateAvailability = async (req: Request, res: Response, next: Next
     const id = parseInt(req.params.id);
     const { available } = req.body;
     const item = await menuService.updateAvailability(id, available, req.user!);
-    
-    const io = getIO();
-    io.of('/staff').emit('menu:availability_changed', { menuItemId: id, available });
-    io.of('/public').emit('menu:availability_changed', { menuItemId: id, available });
+    await broadcastAvailability([id]);
+    res.json(item);
+  } catch (error) {
+    next(error);
+  }
+};
 
+export const updateStock = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = parseInt(req.params.id);
+    const { stock, previous } = updateStockSchema.parse(req.body);
+    const item = await menuService.updateStock(id, stock, previous, req.user!);
+    await broadcastAvailability([id]);
     res.json(item);
   } catch (error) {
     next(error);

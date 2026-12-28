@@ -6,6 +6,7 @@ import { getIO } from '../../socket/socket';
 import { isDeliveryTimeBlocked } from '../../utils/deliveryWindow';
 import { isEffectivelyOpen } from '../../utils/trailerSchedule';
 import { normalizePhone } from '../../utils/phone';
+import { assertEnoughStock, broadcastAvailability, releaseStock, sumByMenuItem, takeStock } from '../menu/stock';
 
 const ACTIVE_STATUSES: OrderStatus[] = ['AGUARDANDO', 'PREPARANDO', 'PRONTO', 'EM_ROTA'];
 
@@ -15,7 +16,9 @@ const ORDER_INCLUDE = {
   createdBy: { select: { id: true, username: true, role: true } }
 };
 
-const TX_TIMEOUT = { timeout: 15000 };
+// maxWait: quanto um pedido espera por conexão livre. O padrão (2s) estoura num
+// pico, e o cliente receberia "Requisição inválida" em vez de esperar a vez.
+const TX_TIMEOUT = { timeout: 15000, maxWait: 10000 };
 
 // O site e o painel já passam pelo createOrderSchema (zod), mas o bot do
 // WhatsApp chama createOrder direto, com o que o modelo mandou. A checagem
@@ -25,6 +28,16 @@ function assertValidQuantity(quantity: unknown, itemName: string) {
   if (!Number.isInteger(quantity) || (quantity as number) < 1) {
     throw { status: 400, message: `Quantidade inválida para '${itemName}'. Use um número inteiro a partir de 1.` };
   }
+}
+
+async function retakeStock(tx: Prisma.TransactionClient, orderId: number): Promise<number[]> {
+  // Cancelado depois de entregue mantém o registro (nada foi devolvido), então
+  // não há o que tirar de novo.
+  if (await tx.stockReservation.count({ where: { orderId } })) return [];
+  const lines = await tx.orderItem.findMany({ where: { orderId }, include: { extras: true } });
+  const { taken, soldOutIds } = await takeStock(tx, lines);
+  await tx.stockReservation.createMany({ data: taken.map((t) => ({ ...t, orderId })) });
+  return soldOutIds;
 }
 
 export const ordersService = {
@@ -172,6 +185,12 @@ export const ordersService = {
       });
     }
 
+    // Recusa rápida, sem abrir transação, para quem já chegou depois de esgotar.
+    // NÃO é o que garante a disputa: quem garante é takeStock, lá embaixo.
+    for (const { menuItemId, quantity } of sumByMenuItem(data.items)) {
+      assertEnoughStock(itemMap.get(menuItemId)!, quantity);
+    }
+
     const total = subtotal.plus(deliveryFeeSnapshot || 0);
 
     if (data.paymentMethod === 'DINHEIRO') {
@@ -212,9 +231,10 @@ export const ordersService = {
       }
     };
 
-    const newOrder = await prisma.$transaction(async (tx) => {
+    const { newOrder, soldOutIds } = await prisma.$transaction(async (tx) => {
+      const { taken, soldOutIds } = await takeStock(tx, data.items);
       const order = await tx.order.create({
-        data: orderData,
+        data: { ...orderData, stockReservations: { createMany: { data: taken } } },
         include: ORDER_INCLUDE
       });
 
@@ -225,10 +245,11 @@ export const ordersService = {
         details: { orderId: order.id, total: order.total.toString(), type: order.type }
       });
 
-      return order;
+      return { newOrder: order, soldOutIds };
     }, TX_TIMEOUT);
 
     getIO().of('/staff').emit('order:created', newOrder);
+    await broadcastAvailability(soldOutIds);
     return newOrder;
   },
 
@@ -277,6 +298,7 @@ export const ordersService = {
     }
 
     const oldStatus = order.status;
+    let stockChangedIds: number[] = [];
 
     const updated = await prisma.$transaction(async (tx) => {
        const res = await tx.order.updateMany({
@@ -289,6 +311,16 @@ export const ordersService = {
 
        if (res.count === 0) {
          throw { status: 409, message: 'O status do pedido mudou enquanto você editava. Recarregue e tente novamente.' };
+       }
+
+       // Entregue e depois cancelado não devolve: a unidade já saiu do trailer.
+       if (newStatus === 'CANCELADO' && oldStatus !== 'ENTREGUE') {
+         stockChangedIds = await releaseStock(tx, orderId);
+       }
+       // ADM/TI podem reabrir um cancelado: o item precisa sair do estoque de
+       // novo, e se não houver mais unidade a reabertura é recusada.
+       if (oldStatus === 'CANCELADO' && newStatus !== 'CANCELADO') {
+         stockChangedIds = await retakeStock(tx, orderId);
        }
 
        const updatedOrder = await tx.order.findUnique({
@@ -321,6 +353,7 @@ export const ordersService = {
     } else {
       getIO().of('/staff').emit('order:status_changed', { orderId, oldStatus, newStatus, changedBy: user.username, updatedOrder: updated });
     }
+    await broadcastAvailability(stockChangedIds);
 
     return updated;
   },
@@ -497,6 +530,7 @@ export const ordersService = {
   // está na chapa, reverter não é mais uma operação de sistema.
   async cancelActiveOrderByCustomer(orderId: number, phone: string, motivo: string) {
     const normalizedPhone = normalizePhone(phone);
+    let stockChangedIds: number[] = [];
 
     const updated = await prisma.$transaction(async (tx) => {
       const res = await tx.order.updateMany({
@@ -510,6 +544,8 @@ export const ordersService = {
         // adotado pra divergência de bairro/endereço nesta mesma jornada.
         throw { status: 409, message: 'Não foi possível cancelar: o pedido já entrou em preparo (ou não foi encontrado em aberto pra este número).' };
       }
+
+      stockChangedIds = await releaseStock(tx, orderId);
 
       const order = await tx.order.findUnique({ where: { id: orderId }, include: ORDER_INCLUDE });
       if (!order) throw { status: 404, message: 'Pedido não encontrado.' };
@@ -534,6 +570,7 @@ export const ordersService = {
     }, TX_TIMEOUT);
 
     getIO().of('/staff').emit('order:cancelled', { orderId, notes: motivo, changedBy: 'Cliente via WhatsApp' });
+    await broadcastAvailability(stockChangedIds);
     return updated;
   }
 };

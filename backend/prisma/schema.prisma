@@ -69,6 +69,9 @@ model MenuItem {
   description    String?
   available      Boolean  @default(true)
   archived       Boolean  @default(false)
+  // null = item não contado (feito na hora). Número = unidades à venda. O banco
+  // tem CHECK (stock >= 0) na migration: nem um bug no código deixa negativo.
+  stock          Int?
   ingredients    Json     @default("[]")
   requiredChoice Json?    @map("required_choice")
   createdAt      DateTime @default(now()) @map("created_at")
@@ -76,8 +79,25 @@ model MenuItem {
 
   orderItems  OrderItem[]
   orderExtras OrderItemExtra[]
+  stockReservations StockReservation[]
 
   @@map("menu_items")
+}
+
+// O que cada pedido tirou do estoque. Existe para o cancelamento devolver
+// exatamente isso, uma vez só, mesmo que o item tenha passado a ser contado
+// (ou deixado de ser) depois do pedido.
+model StockReservation {
+  orderId    Int @map("order_id")
+  menuItemId Int @map("menu_item_id")
+  quantity   Int
+
+  order    Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  menuItem MenuItem @relation(fields: [menuItemId], references: [id], onDelete: Restrict)
+
+  @@id([orderId, menuItemId])
+  @@index([menuItemId])
+  @@map("stock_reservations")
 }
 
 model Neighborhood {
@@ -132,6 +152,7 @@ model Order {
   assignedTo    User?                @relation("AssignedTo", fields: [assignedToId], references: [id], onDelete: SetNull)
   items         OrderItem[]
   statusHistory OrderStatusHistory[]
+  stockReservations StockReservation[]
 
   @@index([status])
   @@index([createdAt])
