@@ -5,6 +5,7 @@ import { env } from './config/env';
 import { errorHandler } from './middleware/errorHandler';
 import { initSocket } from './socket/socket';
 import { startTrailerAutoCloseTicker } from './modules/config/trailerAutoClose';
+import { startTurnWorker } from './modules/whatsapp/turnQueue';
 
 import authRoutes from './modules/auth/auth.routes';
 import menuRoutes from './modules/menu/menu.routes';
@@ -74,4 +75,5 @@ httpServer.listen(env.PORT, () => {
   // Depois do listen: initSocket já rodou, então o broadcast do fechamento
   // automático tem pra quem emitir.
   startTrailerAutoCloseTicker();
+  startTurnWorker();
 });

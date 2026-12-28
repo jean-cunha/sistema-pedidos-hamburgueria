@@ -12,6 +12,7 @@ const MOTIVO_LABEL: Record<string, string> = {
   OUTRO: 'Outro',
   JSON_LEAK: 'Falha do bot — ação não executada',
   TOOL_LOOP_EXHAUSTED: 'Falha do bot — travou tentando',
+  BOT_FAILURE: 'Falha do bot — não conseguiu responder',
 };
 
 // Fase 17.4 -- regra de EXIBIÇÃO, não escreve nada no banco (ver comentário

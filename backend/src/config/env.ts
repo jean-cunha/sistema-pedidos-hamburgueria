@@ -32,6 +32,13 @@ const envSchema = z.object({
   META_VERIFY_TOKEN: z.string().min(6).optional(),
   OPENAI_API_KEY: z.string().min(10).optional(),
   OPENAI_MODEL: z.string().default('gpt-5.1-mini'),
+  // Só pra apontar a OpenAI pra um stub local em teste. Nunca setar em produção.
+  OPENAI_BASE_URL: z.string().url().default('https://api.openai.com/v1'),
+  // Fila do bot (turnQueue.ts). LEASE: quanto tempo uma conversa fica parada
+  // depois que o processo que a atendia morreu. RETRY_BASE: espera da primeira
+  // nova tentativa; dobra a cada falha.
+  WHATSAPP_LEASE_MS: z.coerce.number().int().positive().default(30_000),
+  WHATSAPP_RETRY_BASE_MS: z.coerce.number().int().positive().default(2_000),
   // Base da Graph API. O padrão é a produção; existe como variável só pra
   // permitir apontar pra um stub local e provar o caminho de envio ponta a
   // ponta sem chamar a Meta (Fase 17.2). Nunca setar em produção.

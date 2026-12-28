@@ -112,6 +112,13 @@ async function main() {
       { sendStatus: (s: number) => { status = s; } } as unknown as Response
     );
     assert.strictEqual(status, 200);
+    // O 200 sai antes do atendimento: espera a fila responder a todos.
+    const phones = messages.map((m) => m.from);
+    for (let i = 0; i < 400; i += 1) {
+      if ((await prisma.whatsappTurn.count({ where: { conversation: { phone: { in: phones } } } })) === 0) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.fail('a fila não atendeu em 10s');
   }
   const pedidosDe = (phone: string) => prisma.order.findMany({ where: { customerPhone: { endsWith: phone.slice(-8) } } });
 

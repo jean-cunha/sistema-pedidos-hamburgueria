@@ -17,6 +17,7 @@ const MOTIVO_LABEL: Record<string, string> = {
   // atendente precisa saber que a ação que o bot tentou fazer NÃO aconteceu.
   JSON_LEAK: 'Falha do bot — ação não executada',
   TOOL_LOOP_EXHAUSTED: 'Falha do bot — travou tentando',
+  BOT_FAILURE: 'Falha do bot — não conseguiu responder',
 };
 
 function timeSince(iso: string): string {
