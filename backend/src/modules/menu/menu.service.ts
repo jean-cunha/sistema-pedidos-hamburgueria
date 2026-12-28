@@ -56,6 +56,29 @@ export const updateAvailability = async (id: number, available: boolean, user: J
   });
 };
 
+// Acerto manual da contagem. `previous` é o número que a pessoa tinha na tela:
+// se uma venda mudou o estoque nesse meio tempo, gravar por cima apagaria a
+// venda da conta. Nesse caso recusa e informa o valor atual.
+export const updateStock = async (id: number, stock: number | null, previous: number | null, user: JwtPayload) => {
+  return await prisma.$transaction(async (tx) => {
+    const res = await tx.menuItem.updateMany({ where: { id, stock: previous }, data: { stock } });
+    const item = await tx.menuItem.findUniqueOrThrow({ where: { id } });
+    if (res.count === 0) {
+      throw {
+        status: 409,
+        message: `O estoque de '${item.name}' mudou enquanto você editava. Agora está em ${item.stock ?? 'não contado'}. Confira e salve de novo.`,
+      };
+    }
+    await createLog(tx, {
+      userId: user.userId,
+      username: user.username,
+      action: 'MENU_STOCK_CHANGED',
+      details: { id: item.id, name: item.name, previous, stock }
+    });
+    return item;
+  });
+};
+
 export const archiveItem = async (id: number, archived: boolean, user: JwtPayload) => {
   if (typeof archived !== 'boolean') throw { status: 400, message: 'archived deve ser booleano' };
 

@@ -1,5 +1,6 @@
 import { getConfig } from '../config/config.service';
 import { listItems } from '../menu/menu.service';
+import { isSellable } from '../menu/stock';
 import { listNeighborhoods } from '../neighborhoods/neighborhoods.service';
 import { isDeliveryTimeBlocked } from '../../utils/deliveryWindow';
 import { isEffectivelyOpen } from '../../utils/trailerSchedule';
@@ -34,7 +35,7 @@ export async function buildSystemPrompt(
     description: item.description,
     ingredients: item.ingredients,
     requiredChoice: item.requiredChoice,
-    available: item.available,
+    available: isSellable(item),
   }));
 
   const neighborhoods = rawNeighborhoods.map((n: any) => ({

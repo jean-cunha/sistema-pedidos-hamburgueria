@@ -17,6 +17,9 @@ export interface MenuItem {
   description: string | null;
   available: boolean;
   archived: boolean;
+  // Só vem na rota da equipe (/menu). null = item não contado. No cardápio
+  // público, `available` já considera o estoque e a quantidade não é exposta.
+  stock?: number | null;
   ingredients: string[];
   requiredChoice: RequiredChoice | null;
 }

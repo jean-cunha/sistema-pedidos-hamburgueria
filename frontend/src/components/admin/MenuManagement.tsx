@@ -148,11 +148,71 @@ function ItemForm({ initial, onSave, onCancel, saving }: {
   );
 }
 
+function StockForm({ item, onSaved, onCancel }: {
+  item: MenuItem;
+  onSaved: (item: MenuItem) => void;
+  onCancel: () => void;
+}) {
+  const [counted, setCounted] = useState(item.stock != null);
+  const [value, setValue] = useState(item.stock != null ? String(item.stock) : '');
+  const [previous, setPrevious] = useState(item.stock ?? null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const valid = !counted || /^\d{1,5}$/.test(value.trim());
+
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const { data } = await api.patch<MenuItem>(`/menu/${item.id}/stock`, { stock: counted ? Number(value) : null, previous });
+      onSaved(data);
+    } catch (err: any) {
+      setError(err.response?.data?.error || 'Erro ao salvar o estoque.');
+      // 409 = vendeu enquanto a pessoa contava. Traz o número novo para o
+      // próximo "Salvar" valer, mas mantém o que ela digitou.
+      if (err.response?.status === 409) {
+        const fresh = await api.get<MenuItem[]>('/menu').catch(() => null);
+        if (fresh) setPrevious(fresh.data.find((i) => i.id === item.id)?.stock ?? null);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <label className="flex items-center gap-2">
+        <input type="checkbox" checked={counted} onChange={(e) => setCounted(e.target.checked)} className="h-5 w-5" />
+        <span className="text-sm text-white">Contar unidades deste item</span>
+      </label>
+      {counted ? (
+        <Input label="Unidades à venda" inputMode="numeric" value={value} onChange={(e) => setValue(e.target.value)} placeholder="12" />
+      ) : (
+        <p className="text-sm text-neutral-500">Sem contagem, o item é vendido enquanto estiver marcado como disponível.</p>
+      )}
+      {error && <p role="alert" className="rounded-lg bg-red-950/40 border border-red-900/60 p-3 text-sm text-red-300">{error}</p>}
+      <div className="flex gap-2">
+        <Button variant="ghost" className="flex-1" onClick={onCancel}>Cancelar</Button>
+        <Button className="flex-1" disabled={!valid || saving} onClick={save}>{saving ? 'Salvando...' : 'Salvar'}</Button>
+      </div>
+    </div>
+  );
+}
+
+function statusLabel(item: MenuItem): string {
+  if (item.archived) return ' · arquivado';
+  if (!item.available) return ' · indisponível';
+  if (item.stock === 0) return ' · esgotado';
+  return '';
+}
+
 export function MenuManagement() {
   const [items, setItems] = useState<MenuItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<MenuItem | 'new' | null>(null);
+  const [stockItem, setStockItem] = useState<MenuItem | null>(null);
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
 
@@ -254,13 +314,16 @@ export function MenuManagement() {
           <div key={item.id} className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-neutral-900 border border-neutral-850 p-3 ${item.archived ? 'opacity-50' : ''}`}>
             <div>
               <p className="font-semibold text-white">{item.name} <span className="text-[10px] font-mono uppercase text-neutral-500">{CATEGORIES.find((c) => c.value === item.category)?.label}</span></p>
-              <p className="text-sm text-neutral-500">R$ {item.price}{item.archived ? ' · arquivado' : !item.available ? ' · indisponível' : ''}</p>
+              <p className="text-sm text-neutral-500">R$ {item.price}{statusLabel(item)}</p>
             </div>
             <div className="flex items-center gap-2">
               <label className="flex items-center gap-1 text-sm text-neutral-400">
                 <input type="checkbox" checked={item.available} disabled={busyId === item.id || item.archived} onChange={() => toggleAvailability(item)} className="h-5 w-5" />
                 Disponível
               </label>
+              <Button variant="ghost" size="md" onClick={() => setStockItem(item)} disabled={item.archived}>
+                {item.stock != null ? `Estoque: ${item.stock}` : 'Estoque'}
+              </Button>
               <Button variant="ghost" size="md" onClick={() => setEditing(item)} disabled={item.archived}><Pencil size={16} /></Button>
               <Button variant="ghost" size="md" onClick={() => toggleArchived(item)} disabled={busyId === item.id}>
                 {item.archived ? <ArchiveRestore size={16} /> : <Archive size={16} />}
@@ -270,6 +333,16 @@ export function MenuManagement() {
         ))}
         {items.length === 0 && <p className="py-10 text-center text-sm text-neutral-500">Nenhum item cadastrado.</p>}
       </div>
+
+      <Modal open={stockItem !== null} onClose={() => setStockItem(null)} title={stockItem ? `Estoque: ${stockItem.name}` : ''}>
+        {stockItem && (
+          <StockForm
+            item={stockItem}
+            onSaved={(saved) => { setItems((prev) => prev.map((i) => (i.id === saved.id ? saved : i))); setStockItem(null); }}
+            onCancel={() => setStockItem(null)}
+          />
+        )}
+      </Modal>
 
       <Modal open={editing !== null} onClose={() => setEditing(null)} title={editing === 'new' ? 'Novo item' : 'Editar item'}>
         {editing && (

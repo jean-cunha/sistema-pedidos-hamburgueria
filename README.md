@@ -89,11 +89,31 @@ Sistema rodando localmente, com dados de exemplo — sem nenhuma informação re
 
 - **Um deploy, um domínio.** O Express serve a API em `/api/*`, o Socket.IO e os arquivos estáticos do frontend. Sem CORS, sem segundo pipeline.
 - **Servidor é a fonte de verdade do dinheiro.** Preços vêm do banco pelo `menuItemId`; qualquer total enviado pelo cliente é ignorado. Backend calcula com `Prisma.Decimal`, frontend em centavos inteiros.
+- **O banco decide quem leva a última unidade.** Conferir e descontar o estoque são um `UPDATE` só, com a condição no `WHERE`, dentro da transação do pedido. Detalhes em [Disputa pela última unidade](#disputa-pela-última-unidade).
 - **Snapshots no pedido.** Nome, preço e taxa de entrega são copiados para o pedido no momento da criação. Mudar o cardápio depois não altera histórico financeiro — nem o relatório que já foi exportado.
 - **Painéis operacionais filtram por status, nunca por data.** O turno atravessa a meia-noite; filtrar por "hoje" faria a fila da cozinha sumir às 00:00.
 - **Dois namespaces de socket.** `/staff` exige JWT no handshake e recebe eventos de pedido. `/public` é anônimo e só recebe disponibilidade de item e configuração pública. Nenhum dado de pedido cruza para o público.
 - **Sem hard delete em objeto de domínio.** Item de cardápio é arquivado, bairro é desativado, pedido é cancelado com motivo obrigatório. Toda mudança de status grava histórico na mesma transação.
 - **Login não revela se o usuário existe.** Usuário inexistente e senha errada retornam a mesma resposta.
+
+## Disputa pela última unidade
+
+Dois clientes confirmam a última lata no mesmo segundo. Se o sistema lê o estoque e só depois desconta, os dois leem "1" e os dois compram. O teste de carga dispara 500 pedidos HTTP simultâneos contra o servidor real, com PostgreSQL real, e compara os dois jeitos:
+
+| Cenário (500 clientes ao mesmo tempo) | Ler e depois descontar | Este projeto |
+|---|---|---|
+| 1 unidade à venda | 4 vendas | **1 venda**, 499 recusas claras |
+| 50 unidades à venda | 500 vendas | **50 vendas**, 450 recusas claras |
+
+O número do jeito ingênuo varia a cada execução; o deste projeto, não.
+
+- **Sem trava mútua:** os itens do pedido são descontados sempre em ordem de ID. Sem isso, pedidos com os mesmos itens em ordem trocada geram *deadlock* no PostgreSQL (o teste reproduz).
+- **Tudo ou nada:** se um item do pedido esgotou, nenhum outro é descontado.
+- **Cancelar devolve uma vez só:** cada pedido registra o que tirou do estoque, e a devolução consome esse registro. Pedido já entregue não devolve.
+- **Contagem opcional:** lanche feito na hora fica sem número e segue só com a chave disponível/esgotado.
+- **Última barreira:** `CHECK (stock >= 0)` no banco.
+
+Limite conhecido: a unidade sai do estoque quando o pedido é criado, e não há prazo de expiração, porque o pagamento é conferido por uma pessoa. Pedido não pago precisa ser cancelado pela equipe para a unidade voltar.
 
 ## Estrutura
 
@@ -162,6 +182,8 @@ npx tsx src/modules/reports/reports.selfcheck.ts  # matemática de dinheiro e va
 # integração: exige um Postgres LOCAL de teste, com migrations e seed (recusa banco sem "test" no nome)
 DATABASE_URL="postgresql://postgres:[senha]@localhost:5432/pedidos_teste" \
   npx tsx src/modules/whatsapp/webhookPedido.selfcheck.ts  # webhook repetido e quantidade inválida vinda da IA
+DATABASE_URL="postgresql://postgres:[senha]@localhost:5432/pedidos_teste" \
+  npx tsx src/modules/orders/estoque.selfcheck.ts          # 500 clientes na última unidade, cancelamento, deadlock
 
 cd frontend
 node --experimental-strip-types scripts/periods.selfcheck.ts  # fronteiras de semana/mês/ano

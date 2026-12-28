@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { ordersService } from '../orders/orders.service';
 import { listItems } from '../menu/menu.service';
+import { isSellable } from '../menu/stock';
 import { listNeighborhoods } from '../neighborhoods/neighborhoods.service';
 import { getConfig } from '../config/config.service';
 import { createOrderSchema } from '../orders/orders.schema';
@@ -17,7 +18,7 @@ export const publicController = {
         description: item.description,
         ingredients: item.ingredients,
         requiredChoice: item.requiredChoice,
-        available: item.available
+        available: isSellable(item)
       }));
       res.json(filtered);
     } catch (error) {
