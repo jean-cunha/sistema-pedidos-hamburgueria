@@ -3,7 +3,13 @@ import type { WhatsappMessage } from '@prisma/client';
 
 const SESSION_TTL_MINUTES = 60;
 
-export async function getRecentHistory(conversationId: number) {
+// `turn` é o que está sendo respondido agora. Mensagem do cliente mais nova que
+// ele fica de fora (terá a própria vez), e as pendentes vão para o fim: podem
+// ter chegado antes da última resposta do bot, mas ainda não foram atendidas.
+export async function getRecentHistory(
+  conversationId: number,
+  turn: { firstMessageId: number; lastMessageId: number }
+) {
   const conversation = await prisma.whatsappConversation.findUniqueOrThrow({
     where: { id: conversationId },
   });
@@ -26,18 +32,20 @@ export async function getRecentHistory(conversationId: number) {
   // deliveryStatus nulo entra porque é mensagem anterior a esta correção
   // (nunca recebeu esse campo) -- tratar como ENVIADA é a leitura correta:
   // o create() antigo só rodava depois da Graph confirmar.
-  return prisma.whatsappMessage.findMany({
+  const messages = await prisma.whatsappMessage.findMany({
     where: {
       conversationId,
       createdAt: { gte: sessionStart },
       OR: [
-        { direction: 'IN' },
+        { direction: 'IN', id: { lte: turn.lastMessageId } },
         { direction: 'OUT', deliveryStatus: 'ENVIADA' },
         { direction: 'OUT', deliveryStatus: null },
       ],
     },
     orderBy: { createdAt: 'asc' },
   });
+  const isPending = (m: WhatsappMessage) => m.direction === 'IN' && m.id >= turn.firstMessageId;
+  return [...messages.filter((m) => !isPending(m)), ...messages.filter(isPending)];
 }
 
 // Mensagem de mídia sem transcrição (áudio/imagem, fora de escopo desta fase)

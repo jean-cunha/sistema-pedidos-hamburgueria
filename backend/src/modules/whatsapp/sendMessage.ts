@@ -70,6 +70,8 @@ async function resolveSendCredentials(
   return { accessToken: env.META_ACCESS_TOKEN, phoneNumberId: env.META_PHONE_NUMBER_ID };
 }
 
+const GRAPH_TIMEOUT_MS = 20_000;
+
 export async function sendWhatsappText(
   to: string,
   conversationId: number,
@@ -107,6 +109,7 @@ export async function sendWhatsappText(
       `${env.META_GRAPH_BASE_URL}/${phoneNumberId}/messages`,
       {
         method: 'POST',
+        signal: AbortSignal.timeout(GRAPH_TIMEOUT_MS),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${accessToken}`,

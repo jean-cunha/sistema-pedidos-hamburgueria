@@ -144,9 +144,14 @@ model Order {
 
   problems String?
 
+  // Mensagem do cliente que autorizou este pedido (só pedido do bot). Única:
+  // é o banco que impede a mesma confirmação de virar dois pedidos.
+  whatsappMessageId Int? @unique @map("whatsapp_message_id")
+
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
+  whatsappMessage WhatsappMessage? @relation(fields: [whatsappMessageId], references: [id], onDelete: SetNull)
   neighborhood  Neighborhood?        @relation(fields: [neighborhoodId], references: [id], onDelete: SetNull)
   createdBy     User?                @relation("CreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   assignedTo    User?                @relation("AssignedTo", fields: [assignedToId], references: [id], onDelete: SetNull)
@@ -312,8 +317,34 @@ model WhatsappConversation {
   updatedAt     DateTime  @updatedAt @map("updated_at")
 
   messages WhatsappMessage[]
+  turn     WhatsappTurn?
 
   @@map("whatsapp_conversations")
+}
+
+// Fila do bot: uma linha por conversa que está devendo resposta. Nasce junto
+// com a mensagem do cliente e só some depois da resposta (ver turnQueue.ts).
+model WhatsappTurn {
+  conversationId    Int       @id @map("conversation_id")
+  firstMessageId    Int       @map("first_message_id")
+  lastMessageId     Int       @map("last_message_id")
+  phoneNumberId     String?   @map("phone_number_id")
+  // Última mensagem da conversa ANTES desta: base da despausa automática.
+  previousMessageAt DateTime? @map("previous_message_at")
+  // Resposta já decidida e ainda não enviada, e a última mensagem que ela
+  // atende. O que o cliente escreveu depois disso ganha um atendimento próprio.
+  replyText         String?   @map("reply_text")
+  replyUpToId       Int?      @map("reply_up_to_id")
+  attempts          Int       @default(0)
+  runAt             DateTime  @map("run_at")
+  // Reserva: quem está atendendo e até quando. Vencida = o processo morreu.
+  leaseToken        String?   @map("lease_token")
+  leaseUntil        DateTime? @map("lease_until")
+
+  conversation WhatsappConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([runAt])
+  @@map("whatsapp_turns")
 }
 
 // Fase 15.1 -- a conexão WhatsApp vira dado, não variável de ambiente. Como
@@ -384,6 +415,7 @@ model WhatsappMessage {
   createdAt      DateTime         @default(now()) @map("created_at")
 
   conversation WhatsappConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  order        Order?
 
   @@index([conversationId, createdAt])
   @@map("whatsapp_messages")

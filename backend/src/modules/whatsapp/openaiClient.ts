@@ -25,6 +25,9 @@ export type ChatMessage =
   | { role: 'assistant'; content: string | null; tool_calls: OpenAIToolCall[] }
   | { role: 'tool'; tool_call_id: string; content: string };
 
+// Sem prazo, uma conexão pendurada prenderia a conversa para sempre.
+const OPENAI_TIMEOUT_MS = 45_000;
+
 export async function callOpenAI(
   systemPrompt: string,
   history: ChatMessage[]
@@ -49,8 +52,9 @@ export async function callOpenAI(
     body.reasoning_effort = 'none';
   }
 
-  const response = await fetch('https://api.openai.com/v1/chat/completions', {
+  const response = await fetch(`${env.OPENAI_BASE_URL}/chat/completions`, {
     method: 'POST',
+    signal: AbortSignal.timeout(OPENAI_TIMEOUT_MS),
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${env.OPENAI_API_KEY}`,

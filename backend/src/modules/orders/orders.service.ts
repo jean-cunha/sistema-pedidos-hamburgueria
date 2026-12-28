@@ -50,7 +50,8 @@ export const ordersService = {
     userId?: number,
     username?: string,
     clientOnline = false,
-    deliveryGraceUntil: Date | null = null
+    deliveryGraceUntil: Date | null = null,
+    whatsappMessageId: number | null = null
   ) {
     const config = await prisma.systemConfig.findUnique({ where: { id: 1 } });
     if (!config) throw { status: 500, message: 'Configuração não encontrada' };
@@ -221,6 +222,7 @@ export const ordersService = {
       createdByName: username || null,
       clientOnline,
       requiresStaffConfirmation,
+      whatsappMessageId,
       items: { create: orderItemsData },
       statusHistory: {
         create: {

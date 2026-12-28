@@ -90,6 +90,7 @@ Sistema rodando localmente, com dados de exemplo — sem nenhuma informação re
 - **Um deploy, um domínio.** O Express serve a API em `/api/*`, o Socket.IO e os arquivos estáticos do frontend. Sem CORS, sem segundo pipeline.
 - **Servidor é a fonte de verdade do dinheiro.** Preços vêm do banco pelo `menuItemId`; qualquer total enviado pelo cliente é ignorado. Backend calcula com `Prisma.Decimal`, frontend em centavos inteiros.
 - **O banco decide quem leva a última unidade.** Conferir e descontar o estoque são um `UPDATE` só, com a condição no `WHERE`, dentro da transação do pedido. Detalhes em [Disputa pela última unidade](#disputa-pela-última-unidade).
+- **O bot não perde cliente quando o servidor cai.** Cada mensagem entra numa fila no próprio PostgreSQL e só sai depois de respondida. Detalhes em [Queda no meio do atendimento](#queda-no-meio-do-atendimento).
 - **Snapshots no pedido.** Nome, preço e taxa de entrega são copiados para o pedido no momento da criação. Mudar o cardápio depois não altera histórico financeiro — nem o relatório que já foi exportado.
 - **Painéis operacionais filtram por status, nunca por data.** O turno atravessa a meia-noite; filtrar por "hoje" faria a fila da cozinha sumir às 00:00.
 - **Dois namespaces de socket.** `/staff` exige JWT no handshake e recebe eventos de pedido. `/public` é anônimo e só recebe disponibilidade de item e configuração pública. Nenhum dado de pedido cruza para o público.
@@ -114,6 +115,27 @@ O número do jeito ingênuo varia a cada execução; o deste projeto, não.
 - **Última barreira:** `CHECK (stock >= 0)` no banco.
 
 Limite conhecido: a unidade sai do estoque quando o pedido é criado, e não há prazo de expiração, porque o pagamento é conferido por uma pessoa. Pedido não pago precisa ser cancelado pela equipe para a unidade voltar.
+
+## Queda no meio do atendimento
+
+O cliente escreve "pode fechar" e o servidor morre: antes de criar o pedido, depois de criar ou no meio do envio da confirmação. O teste liga o servidor real, com PostgreSQL real, e o derruba com `SIGKILL` (como numa falta de energia). OpenAI e WhatsApp são simulados.
+
+| 40 clientes, 8 quedas em momentos aleatórios | Antes | Este projeto |
+|---|---|---|
+| Clientes sem pedido | 7 | **0** |
+| Clientes sem resposta | 9 | **0** |
+| Pedidos repetidos | 0 | **0** |
+
+Os números de "antes" variam a cada execução; os zeros deste projeto são exigidos pelo teste.
+
+- **O 200 só sai depois de gravar.** Mensagem e fila entram na mesma transação. Se a gravação falhar, o WhatsApp recebe erro e entrega de novo.
+- **Uma confirmação vale um pedido.** O pedido guarda qual mensagem do cliente o autorizou, com unicidade no banco. "Sim" seguido de "pode fechar" gera um pedido só, mesmo que a IA peça dois.
+- **A resposta é salva antes do envio.** Depois de uma queda, o sistema reenvia o que já tinha decidido, sem consultar a IA de novo.
+- **Reserva com prazo.** Quem atende renova a reserva da conversa. Se o processo morre, ela vence em 30 segundos e o atendimento continua.
+- **Falha externa tem fim.** OpenAI ou WhatsApp fora do ar: 6 tentativas com espera crescente e depois a conversa vai para a fila de atendimento humano, com o motivo.
+- **Mensagem velha não vira pedido.** Confirmação com mais de 15 minutos recebe um pedido de desculpas e uma pergunta, não um lanche.
+
+Limite conhecido: se a queda acontece entre o WhatsApp aceitar a resposta e o sistema anotar isso, o cliente recebe a mesma resposta duas vezes. O pedido não se repete.
 
 ## Estrutura
 
@@ -184,6 +206,8 @@ DATABASE_URL="postgresql://postgres:[senha]@localhost:5432/pedidos_teste" \
   npx tsx src/modules/whatsapp/webhookPedido.selfcheck.ts  # webhook repetido e quantidade inválida vinda da IA
 DATABASE_URL="postgresql://postgres:[senha]@localhost:5432/pedidos_teste" \
   npx tsx src/modules/orders/estoque.selfcheck.ts          # 500 clientes na última unidade, cancelamento, deadlock
+DATABASE_URL="postgresql://postgres:[senha]@localhost:5432/pedidos_teste" \
+  npx tsx src/modules/whatsapp/retomada.selfcheck.ts       # derruba o servidor em cada etapa do atendimento do bot
 
 cd frontend
 node --experimental-strip-types scripts/periods.selfcheck.ts  # fronteiras de semana/mês/ano

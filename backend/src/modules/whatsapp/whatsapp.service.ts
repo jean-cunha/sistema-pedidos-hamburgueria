@@ -13,6 +13,8 @@ import { computeDeliveryGrace } from '../../utils/deliveryWindow';
 // (CONTEXTO 5.7: não criar um segundo). sendMessage.ts não importa deste
 // arquivo, então não há ciclo.
 import { sendWhatsappText } from './sendMessage';
+import { enqueueTurn } from './turnQueue';
+import { findOrderOfTurn } from './turnOrder';
 
 export function isValidSignature(rawBody: Buffer, signatureHeader: string | undefined): boolean {
   if (!signatureHeader) return false;
@@ -225,60 +227,75 @@ export const NON_TEXT_REPLIES: Record<string, string> = {
 export const NON_TEXT_REPLY_DEFAULT =
   'Não consigo processar esse tipo de mensagem por aqui ainda. Pode me escrever em texto o que você precisa?';
 
-// Fase 14.8 -- exportada (antes era privada): o novo loop em receive() precisa
-// dela pra saber em qual conversationId gravar/consultar, não só
-// storeInboundMessages.
-export async function findOrCreateConversation(phone: string, messageAt: Date = new Date()) {
+async function findOrCreateConversation(tx: Prisma.TransactionClient, phone: string, messageAt: Date) {
   // Grace só é gravado quando computeDeliveryGrace devolve valor (mensagem
   // entre 18:00 e 23:59). Fora dessa faixa o campo fica de fora do update de
   // propósito -- sobrescrever com null às 00:05 apagaria exatamente a
   // tolerância que a mensagem das 23:5x concedeu.
   const deliveryGraceUntil = computeDeliveryGrace(messageAt);
-  return prisma.whatsappConversation.upsert({
+  return tx.whatsappConversation.upsert({
     where: { phone },
     update: { lastInboundAt: new Date(), ...(deliveryGraceUntil ? { deliveryGraceUntil } : {}) },
     create: { phone, lastInboundAt: new Date(), deliveryGraceUntil },
   });
 }
 
-// Recebe as mensagens já roteadas por routeWebhookChanges (Fase 15.1) em vez
-// de navegar o payload de novo -- antes o mesmo payload era percorrido três
-// vezes por requisição, e a navegação daqui não tinha como saber o field.
+// Grava as mensagens já roteadas por routeWebhookChanges e põe cada conversa na
+// fila do bot, na MESMA transação: ou o banco tem as duas coisas, ou nenhuma, e
+// aí o Meta não recebe 200 e entrega de novo.
 //
 // Devolve SÓ as mensagens gravadas agora. A constraint única de waMessageId é
 // quem decide, inclusive entre entregas simultâneas: de N entregas da mesma
-// mensagem, uma grava e as outras caem no P2002. Quem chama precisa agir em
-// cima deste retorno, nunca da lista original -- reentrega processada de novo
-// faz o bot responder duas vezes e pode criar o mesmo pedido duas vezes.
+// mensagem, uma grava e as outras caem no P2002.
 export async function storeInboundMessages(
   messages: Array<InboundMessage & { phoneNumberId?: string }>
-): Promise<Array<InboundMessage & { phoneNumberId?: string }>> {
-  const novas: Array<InboundMessage & { phoneNumberId?: string }> = [];
+): Promise<Array<{ message: InboundMessage; conversationId: number }>> {
+  const novas: Array<{ message: InboundMessage; conversationId: number }> = [];
   for (const inbound of messages) {
-    const { phoneNumberId: _phoneNumberId, ...message } = inbound;
-    // phoneNumberId é contexto adicionado por extractMessages (Fase 15.3),
-    // não fazia parte do payload original do Meta -- não entra em
-    // rawPayload, que precisa continuar sendo exatamente o que chegou.
-    const conversation = await findOrCreateConversation(message.from, extractMessageTimestamp(message));
+    // phoneNumberId é contexto adicionado por routeWebhookChanges (Fase 15.3),
+    // não entra em rawPayload, que precisa ser exatamente o que chegou.
+    const { phoneNumberId, ...message } = inbound;
+    if (typeof message.from !== 'string' || typeof message.id !== 'string') {
+      // Nunca vai gravar; recusar o POST faria o Meta reenviar por 36h.
+      console.error('[WHATSAPP_MALFORMED_MESSAGE]', { type: message.type });
+      continue;
+    }
 
     try {
-      await prisma.whatsappMessage.create({
-        data: {
+      const conversationId = await prisma.$transaction(async (tx) => {
+        // Primeiro comando de propósito: trava a linha da conversa, e com isso
+        // as mensagens de um mesmo cliente entram na fila em ordem de ID.
+        const conversation = await findOrCreateConversation(tx, message.from, extractMessageTimestamp(message));
+        const previous = await tx.whatsappMessage.findFirst({
+          where: { conversationId: conversation.id },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
+        });
+        const saved = await tx.whatsappMessage.create({
+          data: {
+            conversationId: conversation.id,
+            waMessageId: message.id,
+            direction: 'IN',
+            content: extractTextContent(message),
+            rawPayload: message as Prisma.InputJsonValue,
+          },
+        });
+        await enqueueTurn(tx, {
           conversationId: conversation.id,
-          waMessageId: message.id,
-          direction: 'IN',
-          content: extractTextContent(message),
-          rawPayload: message as Prisma.InputJsonValue,
-        },
+          messageId: saved.id,
+          phoneNumberId,
+          previousMessageAt: previous?.createdAt ?? null,
+        });
+        return conversation.id;
       });
-      novas.push(inbound);
+      novas.push({ message, conversationId });
     } catch (err: unknown) {
-      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-        // waMessageId duplicado -- reentrega do Meta, já processada. Não é erro.
-        console.log('[WHATSAPP_DUPLICATE_IGNORED]', { waMessageId: message.id });
-        continue;
-      }
-      throw err;
+      const isDuplicate =
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002' &&
+        (await prisma.whatsappMessage.count({ where: { waMessageId: message.id } })) > 0;
+      if (!isDuplicate) throw err;
+      console.log('[WHATSAPP_DUPLICATE_IGNORED]', { waMessageId: message.id });
     }
   }
   return novas;
@@ -455,7 +472,12 @@ async function resolveCriarPedidoData(args: CriarPedidoArgs, phone: string) {
 // tool -- nunca deixa uma falha de negócio (delivery bloqueado, item
 // esgotado, bairro fora de área) virar exceção: o passo 9 do system prompt
 // só funciona se o modelo receber esse motivo pra repassar ao cliente.
-async function handleCriarPedido(args: CriarPedidoArgs, phone: string, conversationId: number): Promise<string> {
+async function handleCriarPedido(
+  args: CriarPedidoArgs,
+  phone: string,
+  conversationId: number,
+  messageId: number
+): Promise<string> {
   // Nunca cria pedido sem confirmação explícita do cliente sobre o resumo.
   // Checado ANTES de qualquer resolução/validação: um pedido com item errado
   // mas confirmado é problema do cliente; um pedido certo sem confirmação é
@@ -469,7 +491,20 @@ async function handleCriarPedido(args: CriarPedidoArgs, phone: string, conversat
     });
   }
 
+  const jaCriado = (order: { id: number; total: Prisma.Decimal }) => {
+    console.warn('[WHATSAPP_BOT_PEDIDO_REPETIDO_EVITADO]', { conversationId, orderId: order.id });
+    return JSON.stringify({
+      sucesso: true,
+      numero_pedido: order.id,
+      total: Number(order.total),
+      observacao: 'Este pedido já tinha sido criado com a confirmação do cliente. Nenhum pedido novo foi feito.',
+    });
+  };
+
   try {
+    const existente = await findOrderOfTurn(conversationId, messageId);
+    if (existente) return jaCriado(existente);
+
     const data = await resolveCriarPedidoData(args, phone);
     // Tolerância desta conversa (ver computeDeliveryGrace): sem repassar, o
     // prompt ofereceria delivery às 00:05 e o createOrder recusaria logo
@@ -480,10 +515,16 @@ async function handleCriarPedido(args: CriarPedidoArgs, phone: string, conversat
       undefined,
       'Cliente (WhatsApp)',
       true,
-      conversation?.deliveryGraceUntil ?? null
+      conversation?.deliveryGraceUntil ?? null,
+      messageId
     );
     return JSON.stringify({ sucesso: true, numero_pedido: order.id, total: Number(order.total) });
   } catch (err: any) {
+    if (err?.code === 'P2002') {
+      // Dois processos na mesma conversa: o banco deixou passar só o primeiro.
+      const vencedor = await prisma.order.findUnique({ where: { whatsappMessageId: messageId } });
+      if (vencedor) return jaCriado(vencedor);
+    }
     const message = err?.message ?? 'Não foi possível criar o pedido agora.';
     console.error('[WHATSAPP_BOT_CRIAR_PEDIDO_FAILED]', { phone, args, error: err });
     return JSON.stringify({ sucesso: false, erro: message });
@@ -549,10 +590,12 @@ export async function dispatchToolCall(
   name: string,
   args: Record<string, unknown>,
   conversationId: number,
-  phone: string
+  phone: string,
+  // Mensagem do cliente que está sendo atendida: é ela que autoriza o pedido.
+  messageId: number
 ): Promise<string> {
   if (name === 'criar_pedido') {
-    return handleCriarPedido(args as unknown as CriarPedidoArgs, phone, conversationId);
+    return handleCriarPedido(args as unknown as CriarPedidoArgs, phone, conversationId, messageId);
   }
 
   if (name === 'consultar_pedido_ativo') {
@@ -598,7 +641,7 @@ export async function dispatchToolCall(
 
 // Fase 14.7 -- destrava conversa pausada por transferir_para_humano.
 // Fase 17 -- limpa handoffAt junto. Os DOIS caminhos de "bot volta a
-// responder" (este, manual, e a despausa automática em receive()) precisam
+// responder" (este, manual, e a despausa automática em turnReply.ts) precisam
 // deixar o mesmo estado. Se só um limpasse, uma conversa despausada pelo
 // outro caminho voltaria ao topo da fila numa mensagem futura por causa de um
 // handoffAt velho, sem handoff ativo nenhum -- e o cronômetro "esperando há X
@@ -959,27 +1002,4 @@ export async function sendPanelMessage(
   });
 
   return saved;
-}
-
-// Instante da última mensagem de cada conversa ANTES de storeInboundMessages
-// gravar as novas. Existe por causa da armadilha de ordem de execução descrita
-// em shouldAutoUnpause: depois da gravação, "última mensagem" é a que acabou
-// de chegar, o intervalo dá zero e a despausa nunca dispara, em silêncio.
-export async function snapshotBeforeInbound(phones: string[]): Promise<Map<string, Date | null>> {
-  const unicos = Array.from(new Set(phones));
-  const snapshot = new Map<string, Date | null>();
-  if (unicos.length === 0) return snapshot;
-
-  const conversas = await prisma.whatsappConversation.findMany({
-    where: { phone: { in: unicos } },
-    select: {
-      phone: true,
-      messages: { orderBy: { createdAt: 'desc' }, take: 1, select: { createdAt: true } },
-    },
-  });
-
-  for (const c of conversas) {
-    snapshot.set(c.phone, c.messages[0]?.createdAt ?? null);
-  }
-  return snapshot;
 }

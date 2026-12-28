@@ -45,12 +45,11 @@ type MessageEcho = { to: string; id: string; type?: unknown; text?: unknown } & 
 //      humano respondiam o cliente. É o pior desfecho possível e era um bug
 //      vivo antes desta fase.
 //
-// ARMADILHA DE ORDEM DE EXECUÇÃO (a fase avisa, e é real): em receive(),
-// storeInboundMessages grava o IN novo ANTES deste loop. Se `lastMessageAt`
-// vier da mensagem recém-gravada, o intervalo dá zero e a despausa NUNCA
-// dispara, em silêncio. Por isso o instante é capturado antes da escrita, em
-// snapshotBeforeInbound(), e chega aqui por parâmetro -- nunca é lido de
-// dentro desta função.
+// ARMADILHA DE ORDEM DE EXECUÇÃO (a fase avisa, e é real): a mensagem nova já
+// está gravada quando isto roda. Se `lastMessageAt` viesse dela, o intervalo
+// daria zero e a despausa NUNCA dispararia, em silêncio. Por isso o instante é
+// capturado antes da escrita, em storeInboundMessages, e viaja na fila
+// (WhatsappTurn.previousMessageAt) -- nunca é lido de dentro desta função.
 export function shouldAutoUnpause(
   conversation: {
     botPaused: boolean;
@@ -151,16 +150,24 @@ export async function handleMessageEcho(echo: MessageEcho): Promise<void> {
 // respondeu pelo celular", e é o que a despausa automática de 30 min olha.
 // Aqui humano nenhum falou ainda, então a conversa só sai da fila pelo
 // "Retomar bot" no painel -- igual à pausa por transferir_para_humano.
+// BOT_FAILURE fica fora de MOTIVOS_SEM_DESPAUSA_AUTOMATICA de propósito: OpenAI
+// ou WhatsApp fora do ar passa sozinho, então o bot pode voltar.
+const RESUMO_POR_MOTIVO = {
+  JSON_LEAK:
+    'O bot tentou acionar uma função e escreveu os dados no texto em vez de executá-la. A ação NÃO aconteceu -- confira o que o cliente pediu.',
+  TOOL_LOOP_EXHAUSTED: 'O bot ficou tentando acionar funções sem conseguir responder. Confira o que o cliente pediu.',
+  BOT_FAILURE: 'O bot não conseguiu responder depois de várias tentativas (falha técnica). Confira o que o cliente pediu.',
+};
+
 export async function pauseForHumanReview(
   conversationId: number,
-  motivo: 'JSON_LEAK' | 'TOOL_LOOP_EXHAUSTED',
+  motivo: keyof typeof RESUMO_POR_MOTIVO,
   phone: string,
   details: Record<string, unknown>
 ): Promise<void> {
+  const naoEntregue = details.respostaNaoEntregue;
   const resumo =
-    motivo === 'JSON_LEAK'
-      ? 'O bot tentou acionar uma função e escreveu os dados no texto em vez de executá-la. A ação NÃO aconteceu -- confira o que o cliente pediu.'
-      : 'O bot ficou tentando acionar funções sem conseguir responder. Confira o que o cliente pediu.';
+    RESUMO_POR_MOTIVO[motivo] + (naoEntregue ? ` O cliente ainda NÃO recebeu esta resposta: "${naoEntregue}"` : '');
 
   await prisma.whatsappConversation.update({
     where: { id: conversationId },
