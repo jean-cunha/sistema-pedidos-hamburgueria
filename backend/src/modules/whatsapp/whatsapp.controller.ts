@@ -88,7 +88,7 @@ export const receive = async (req: Request, res: Response) => {
     // escrita, e entregue ao shouldAutoUnpause por parâmetro.
     const anteriores = await snapshotBeforeInbound(messages.map((m) => m.from));
 
-    await storeInboundMessages(messages);
+    const novas = await storeInboundMessages(messages);
 
     // Fase 15.4 -- eco de mensagem que o humano mandou pelo app WhatsApp
     // Business (Coexistence): pausa o bot pra valer antes de processar
@@ -97,7 +97,8 @@ export const receive = async (req: Request, res: Response) => {
       await handleMessageEcho(echo);
     }
 
-    for (const message of messages) {
+    // Só as novas: reentrega do Meta já foi atendida na primeira vez.
+    for (const message of novas) {
       let conversation = await findOrCreateConversation(message.from, extractMessageTimestamp(message));
 
       // Fase 17.3 -- a thread aberta no painel precisa receber a mensagem do

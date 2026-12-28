@@ -17,6 +17,16 @@ const ORDER_INCLUDE = {
 
 const TX_TIMEOUT = { timeout: 15000 };
 
+// O site e o painel já passam pelo createOrderSchema (zod), mas o bot do
+// WhatsApp chama createOrder direto, com o que o modelo mandou. A checagem
+// fica aqui, no ponto por onde todo pedido passa, porque quantidade zero ou
+// negativa vira dinheiro errado no total.
+function assertValidQuantity(quantity: unknown, itemName: string) {
+  if (!Number.isInteger(quantity) || (quantity as number) < 1) {
+    throw { status: 400, message: `Quantidade inválida para '${itemName}'. Use um número inteiro a partir de 1.` };
+  }
+}
+
 export const ordersService = {
   // deliveryGraceUntil é a tolerância de delivery da CONVERSA do WhatsApp --
   // regra de conversa, não do site: só o bot passa esse argumento
@@ -96,6 +106,10 @@ export const ordersService = {
       }
     }
 
+    if (!Array.isArray(data.items) || data.items.length === 0) {
+      throw { status: 400, message: 'O pedido precisa ter pelo menos um item.' };
+    }
+
     const menuItemIds = data.items.map((i: any) => i.menuItemId);
     const extrasIds = data.items.flatMap((i: any) => i.extras.map((e: any) => e.menuItemId));
     const allIds = Array.from(new Set([...menuItemIds, ...extrasIds]));
@@ -113,6 +127,8 @@ export const ordersService = {
         throw { status: 400, message: `O item '${dbItem.name}' está esgotado ou não faz mais parte do cardápio.` };
       }
 
+      assertValidQuantity(item.quantity, dbItem.name);
+
       if (dbItem.requiredChoice) {
         const choice = dbItem.requiredChoice as any;
         if (!Array.isArray(choice?.options) || !item.selectedChoice || !choice.options.includes(item.selectedChoice)) {
@@ -129,6 +145,8 @@ export const ordersService = {
         if (dbExtra.archived || !dbExtra.available) {
           throw { status: 400, message: `O extra '${dbExtra.name}' está esgotado.` };
         }
+
+        assertValidQuantity(extra.quantity, dbExtra.name);
 
         lineTotal = lineTotal.plus(new Prisma.Decimal(dbExtra.price).times(extra.quantity));
 

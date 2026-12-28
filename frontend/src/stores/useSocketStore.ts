@@ -12,6 +12,25 @@ import { playNewOrderAlert } from '../utils/alertSound';
 // painel quando querem -- som lá seria ruído.
 const ROLES_WITH_ORDER_SOUND = new Set(['GARCOM', 'CHAPISTA']);
 
+// Fora do connectStaff de propósito: ele roda de novo a cada troca de painel, e
+// trocar de painel durante a queda não pode fazer esquecer que ela aconteceu.
+let staffConnectionLost = false;
+
+function alertNewOrder() {
+  const role = useAuthStore.getState().user?.role;
+  if (role && ROLES_WITH_ORDER_SOUND.has(role)) playNewOrderAlert();
+}
+
+// O Socket.IO reconecta sozinho, mas NÃO reentrega o que foi emitido durante a
+// queda: sem buscar de novo, o pedido fica no banco e a cozinha só descobre se
+// alguém recarregar a página.
+async function recoverMissedOrders() {
+  const known = new Set(useOrdersStore.getState().orders.map((o) => o.id));
+  await useOrdersStore.getState().fetchOrders();
+  const missedNewOrder = useOrdersStore.getState().orders.some((o) => o.status === 'AGUARDANDO' && !known.has(o.id));
+  if (missedNewOrder) alertNewOrder();
+}
+
 interface SocketState {
   publicConnected: boolean;
   staffConnected: boolean;
@@ -34,15 +53,18 @@ export const useSocketStore = create<SocketState>((set) => ({
 
   connectStaff: () => {
     const socket = getStaffSocket();
-    socket.off('connect').on('connect', () => set({ staffConnected: true }));
-    socket.off('disconnect').on('disconnect', () => set({ staffConnected: false }));
+    socket.off('connect').on('connect', () => {
+      set({ staffConnected: true });
+      if (staffConnectionLost) void recoverMissedOrders();
+      staffConnectionLost = false;
+    });
+    socket.off('disconnect').on('disconnect', () => { staffConnectionLost = true; set({ staffConnected: false }); });
     socket.off('order:created').on('order:created', (order: any) => {
       // Reconexão do socket pode reentregar um pedido que já está na lista --
       // só toca pra pedido realmente novo pra este painel.
       const isNew = !useOrdersStore.getState().orders.some((o) => o.id === order.id);
       useOrdersStore.getState().upsertOrder(order);
-      const role = useAuthStore.getState().user?.role;
-      if (isNew && role && ROLES_WITH_ORDER_SOUND.has(role)) playNewOrderAlert();
+      if (isNew) alertNewOrder();
     });
     socket.off('order:status_changed').on('order:status_changed', (data: any) => { if (data.updatedOrder) useOrdersStore.getState().upsertOrder(data.updatedOrder); });
     socket.off('order:confirmed').on('order:confirmed', (data: any) => { if (data.updatedOrder) useOrdersStore.getState().upsertOrder(data.updatedOrder); });
@@ -72,6 +94,7 @@ export const useSocketStore = create<SocketState>((set) => ({
 
   disconnectAll: () => {
     disconnectSockets();
+    staffConnectionLost = false; // saída voluntária, não é queda
     set({ publicConnected: false, staffConnected: false });
   },
 }));
