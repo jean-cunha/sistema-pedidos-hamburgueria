@@ -159,6 +159,10 @@ cd backend
 npx tsx src/utils/dateLogic.selfcheck.ts          # corte de delivery, tolerância, fronteira de expediente
 npx tsx src/modules/reports/reports.selfcheck.ts  # matemática de dinheiro e validação de período
 
+# integração: exige um Postgres LOCAL de teste, com migrations e seed (recusa banco sem "test" no nome)
+DATABASE_URL="postgresql://postgres:[senha]@localhost:5432/pedidos_teste" \
+  npx tsx src/modules/whatsapp/webhookPedido.selfcheck.ts  # webhook repetido e quantidade inválida vinda da IA
+
 cd frontend
 node --experimental-strip-types scripts/periods.selfcheck.ts  # fronteiras de semana/mês/ano
 ```

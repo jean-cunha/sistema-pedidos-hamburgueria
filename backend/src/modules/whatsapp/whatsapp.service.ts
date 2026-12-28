@@ -244,10 +244,18 @@ export async function findOrCreateConversation(phone: string, messageAt: Date = 
 // Recebe as mensagens já roteadas por routeWebhookChanges (Fase 15.1) em vez
 // de navegar o payload de novo -- antes o mesmo payload era percorrido três
 // vezes por requisição, e a navegação daqui não tinha como saber o field.
+//
+// Devolve SÓ as mensagens gravadas agora. A constraint única de waMessageId é
+// quem decide, inclusive entre entregas simultâneas: de N entregas da mesma
+// mensagem, uma grava e as outras caem no P2002. Quem chama precisa agir em
+// cima deste retorno, nunca da lista original -- reentrega processada de novo
+// faz o bot responder duas vezes e pode criar o mesmo pedido duas vezes.
 export async function storeInboundMessages(
   messages: Array<InboundMessage & { phoneNumberId?: string }>
-): Promise<void> {
-  for (const { phoneNumberId: _phoneNumberId, ...message } of messages) {
+): Promise<Array<InboundMessage & { phoneNumberId?: string }>> {
+  const novas: Array<InboundMessage & { phoneNumberId?: string }> = [];
+  for (const inbound of messages) {
+    const { phoneNumberId: _phoneNumberId, ...message } = inbound;
     // phoneNumberId é contexto adicionado por extractMessages (Fase 15.3),
     // não fazia parte do payload original do Meta -- não entra em
     // rawPayload, que precisa continuar sendo exatamente o que chegou.
@@ -263,14 +271,17 @@ export async function storeInboundMessages(
           rawPayload: message as Prisma.InputJsonValue,
         },
       });
+      novas.push(inbound);
     } catch (err: unknown) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
         // waMessageId duplicado -- reentrega do Meta, já processada. Não é erro.
+        console.log('[WHATSAPP_DUPLICATE_IGNORED]', { waMessageId: message.id });
         continue;
       }
       throw err;
     }
   }
+  return novas;
 }
 
 // Formato exato do schema `criar_pedido` em tools.ts -- o modelo só manda
